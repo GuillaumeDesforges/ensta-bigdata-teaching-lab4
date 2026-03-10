@@ -1,0 +1,207 @@
+# =============================================================================
+# DataCorp Cluster - Big Data Security CTF Lab
+# Intentionally vulnerable Hadoop + Spark environment
+# For educational use only
+# =============================================================================
+
+networks:
+  datacorp-net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
+
+volumes:
+  hdfs-namenode:
+  hdfs-datanode:
+
+services:
+
+  # ---------------------------------------------------------------------------
+  # HDFS NameNode - WebHDFS exposed, no auth
+  # Port 9870: Web UI / WebHDFS REST API
+  # Port 9000: HDFS RPC
+  # ---------------------------------------------------------------------------
+  namenode:
+    image: bde2020/hadoop-namenode:2.0.0-hadoop2.7.4-java8
+    container_name: datacorp-namenode
+    hostname: namenode
+    networks:
+      datacorp-net:
+        ipv4_address: 172.28.0.10
+    ports:
+      - "9870:50070"    # WebUI / WebHDFS (mapped from 50070 in hadoop 2.7)
+      - "9000:9000"     # HDFS RPC
+    volumes:
+      - hdfs-namenode:/hadoop/dfs/name
+    environment:
+      CLUSTER_NAME: datacorp
+      CORE_CONF_fs_defaultFS: hdfs://namenode:9000
+      CORE_CONF_hadoop_http_staticuser_user: hdfs
+      HDFS_CONF_dfs_namenode_datanode_registration_ip___hostname___check: "false"
+      HDFS_CONF_dfs_webhdfs_enabled: "true"
+      HDFS_CONF_dfs_permissions_enabled: "false"   # ← NO PERMISSION CHECKS
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:50070"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # ---------------------------------------------------------------------------
+  # HDFS DataNode
+  # Port 50075: DataNode web UI
+  # ---------------------------------------------------------------------------
+  datanode:
+    image: bde2020/hadoop-datanode:2.0.0-hadoop2.7.4-java8
+    container_name: datacorp-datanode
+    hostname: datanode
+    networks:
+      datacorp-net:
+        ipv4_address: 172.28.0.11
+    ports:
+      - "50075:50075"
+    volumes:
+      - hdfs-datanode:/hadoop/dfs/data
+    environment:
+      CORE_CONF_fs_defaultFS: hdfs://namenode:9000
+      HDFS_CONF_dfs_datanode_address: 0.0.0.0:50010
+      HDFS_CONF_dfs_datanode_ipc_address: 0.0.0.0:50020
+    depends_on:
+      namenode:
+        condition: service_healthy
+
+  # ---------------------------------------------------------------------------
+  # YARN ResourceManager - unauthenticated REST API on port 8088
+  # This is the YARN RCE vector
+  # ---------------------------------------------------------------------------
+  resourcemanager:
+    image: bde2020/hadoop-resourcemanager:2.0.0-hadoop2.7.4-java8
+    container_name: datacorp-resourcemanager
+    hostname: resourcemanager
+    networks:
+      datacorp-net:
+        ipv4_address: 172.28.0.12
+    ports:
+      - "8088:8088"    # ResourceManager Web UI + REST API  ← THE ATTACK PORT
+    environment:
+      CORE_CONF_fs_defaultFS: hdfs://namenode:9000
+      YARN_CONF_yarn_resourcemanager_hostname: resourcemanager
+      YARN_CONF_yarn_resourcemanager_address: resourcemanager:8032
+      YARN_CONF_yarn_resourcemanager_scheduler_address: resourcemanager:8030
+      YARN_CONF_yarn_resourcemanager_resource__tracker_address: resourcemanager:8031
+      YARN_CONF_yarn_acl_enable: "false"                     # ← NO ACL
+      YARN_CONF_yarn_log___aggregation___enable: "true"
+    depends_on:
+      namenode:
+        condition: service_healthy
+
+  # ---------------------------------------------------------------------------
+  # YARN NodeManager - executes the containers (commands) submitted via REST
+  # ---------------------------------------------------------------------------
+  nodemanager:
+    image: bde2020/hadoop-nodemanager:2.0.0-hadoop2.7.4-java8
+    container_name: datacorp-nodemanager
+    hostname: nodemanager
+    networks:
+      datacorp-net:
+        ipv4_address: 172.28.0.13
+    ports:
+      - "8042:8042"
+    environment:
+      CORE_CONF_fs_defaultFS: hdfs://namenode:9000
+      YARN_CONF_yarn_resourcemanager_hostname: resourcemanager
+      YARN_CONF_yarn_nodemanager_aux___services: mapreduce_shuffle
+      YARN_CONF_yarn_nodemanager_aux___services_mapreduce__shuffle_class: org.apache.hadoop.mapred.ShuffleHandler
+      CTF_FLAG2: |-
+        FLAG{yarn_rest_api_unauth_rce_d7e9b4f2}
+        # This file lives at /opt/datacorp/flag2.txt on the NodeManager
+        # You got here by executing a command via the YARN REST API
+    entrypoint: ["/bin/bash", "-c", "mkdir -p /opt/datacorp && printf '%s\\n' \"$$CTF_FLAG2\" > /opt/datacorp/flag2.txt && /entrypoint.sh /run.sh"]
+    depends_on:
+      - resourcemanager
+
+  # ---------------------------------------------------------------------------
+  # Apache Spark 3.2.1 - vulnerable to CVE-2022-33891
+  # spark.acls.enable=true is the trigger
+  # Port 8080: Master Web UI
+  # Port 6066: Spark REST API (unauthenticated job submission)
+  # Port 7077: Spark Master RPC
+  # ---------------------------------------------------------------------------
+  spark-master:
+    build:
+      context: ./docker/spark
+      dockerfile: Dockerfile
+    container_name: datacorp-spark-master
+    hostname: spark-master
+    networks:
+      datacorp-net:
+        ipv4_address: 172.28.0.14
+    ports:
+      - "8080:8080"    # Spark Master Web UI
+      - "7077:7077"    # Spark RPC
+      - "6066:6066"    # Spark REST API  ← unauthenticated job submission
+    environment:
+      SPARK_MODE: master
+      SPARK_MASTER_HOST: spark-master
+      SPARK_MASTER_PORT: 7077
+      SPARK_MASTER_WEBUI_PORT: 8080
+      SPARK_MASTER_REST_ENABLED: "true"   # enables port 6066
+      SPARK_CONF_spark_acls_enable: "true"          # ← CVE-2022-33891 trigger
+      SPARK_CONF_spark_admin_acls: "admin"
+      SPARK_CONF_spark_ui_filters: ""
+      CTF_FLAG3: |-
+        FLAG{spark_standalone_rest_unauth_submit_a3c8e1f7}
+        # Obtained by submitting an application via Spark REST API (port 6066)
+      CTF_FLAG4: |-
+        FLAG{cve_2022_33891_spark_ui_rce_b5d2a9e4}
+        # Obtained via CVE-2022-33891: shell injection in Spark UI doAs parameter
+        # This is why spark.acls.enable should not be set without upgrading to 3.3.1+
+
+  spark-worker:
+    build:
+      context: ./docker/spark
+      dockerfile: Dockerfile
+    container_name: datacorp-spark-worker
+    hostname: spark-worker
+    networks:
+      datacorp-net:
+        ipv4_address: 172.28.0.15
+    ports:
+      - "8081:8081"
+      - "4040:4040"    # Spark Driver UI ← CVE-2022-33891 port
+    environment:
+      SPARK_MODE: worker
+      SPARK_MASTER_URL: spark://spark-master:7077
+      SPARK_WORKER_MEMORY: 4G
+      SPARK_WORKER_CORES: 4
+      SPARK_WORKER_WEBUI_PORT: 8081
+      SPARK_CONF_spark_acls_enable: "true"          # ← CVE-2022-33891 trigger
+      SPARK_CONF_spark_admin_acls: "admin"
+      CTF_FLAG3: |-
+        FLAG{spark_standalone_rest_unauth_submit_a3c8e1f7}
+        # Obtained by submitting an application via Spark REST API (port 6066)
+      CTF_FLAG4: |-
+        FLAG{cve_2022_33891_spark_ui_rce_b5d2a9e4}
+        # Obtained via CVE-2022-33891: shell injection in Spark UI doAs parameter
+        # This is why spark.acls.enable should not be set without upgrading to 3.3.1+
+    depends_on:
+      - spark-master
+
+  # ---------------------------------------------------------------------------
+  # Init container - populates HDFS with fake sensitive data and flags
+  # ---------------------------------------------------------------------------
+  hdfs-init:
+    image: bde2020/hadoop-namenode:2.0.0-hadoop2.7.4-java8
+    container_name: datacorp-hdfs-init
+    networks:
+      - datacorp-net
+    volumes:
+      - ./scripts/hdfs-init.sh:/hdfs-init.sh
+    environment:
+      CORE_CONF_fs_defaultFS: hdfs://namenode:9000
+    entrypoint: ["/bin/bash", "/hdfs-init.sh"]
+    depends_on:
+      namenode:
+        condition: service_healthy
+      datanode:
+        condition: service_started
